@@ -41,9 +41,9 @@ export interface Env {
 // ============================================================================
 
 const STRIPE_API_VERSION = "2025-12-15.clover";
-const FIRMKIT_PRICE = { test: "price_1UpaYSCCdhqq9aT44wIEmzGv", live: "" };
+const FIRMKIT_PRICE = { test: "price_1UpaYSCCdhqq9aT44wIEmzGv", live: "price_1Upak7FmJH4parCvLjqCXoRB" };
 // Grok Thyself's own customer portal (the shared account's default is another app's)
-const FIRMKIT_PORTAL = { test: "bpc_1UpadPCCdhqq9aT4dLO3mVq2", live: "" };
+const FIRMKIT_PORTAL = { test: "bpc_1UpadPCCdhqq9aT4dLO3mVq2", live: "bpc_1Upak9FmJH4parCvRfVkEgT0" };
 
 const ownStripe = (env: Env) => new Stripe(env.STRIPE_SECRET, { apiVersion: STRIPE_API_VERSION });
 const firmkitStripe = (env: Env) =>
