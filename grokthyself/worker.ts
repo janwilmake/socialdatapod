@@ -42,12 +42,17 @@ export interface Env {
 
 const STRIPE_API_VERSION = "2025-12-15.clover";
 const FIRMKIT_PRICE = { test: "price_1UpaYSCCdhqq9aT44wIEmzGv", live: "" };
+// Grok Thyself's own customer portal (the shared account's default is another app's)
+const FIRMKIT_PORTAL = { test: "bpc_1UpadPCCdhqq9aT4dLO3mVq2", live: "" };
 
 const ownStripe = (env: Env) => new Stripe(env.STRIPE_SECRET, { apiVersion: STRIPE_API_VERSION });
 const firmkitStripe = (env: Env) =>
   env.STRIPE_KEY ? new Stripe(env.STRIPE_KEY, { apiVersion: STRIPE_API_VERSION, host: env.STRIPE_API_HOST, protocol: "https" }) : null;
+const firmkitMode = (env: Env): "live" | "test" | null =>
+  env.STRIPE_KEY?.startsWith("opsk_live_") ? "live" : env.STRIPE_KEY?.startsWith("opsk_test_") ? "test" : null;
 function firmkitPrice(env: Env): string {
-  return env.STRIPE_KEY?.startsWith("opsk_live_") ? FIRMKIT_PRICE.live : env.STRIPE_KEY?.startsWith("opsk_test_") ? FIRMKIT_PRICE.test : "";
+  const mode = firmkitMode(env);
+  return mode ? FIRMKIT_PRICE[mode] : "";
 }
 
 interface JWTPayload {
@@ -545,6 +550,9 @@ export default {
       if (!auth)
         return Response.json({ error: "Unauthorized" }, { status: 401 });
 
+      // One subscription per user: a second checkout would bill twice.
+      if ((await getRegistry(env).getStatus(auth.sub)).subscribed)
+        return Response.json({ error: "Already subscribed: manage it under Manage subscription" }, { status: 409 });
       const firmkit = firmkitStripe(env);
       const stripe = firmkit ?? ownStripe(env);
       const price = firmkit ? firmkitPrice(env) : env.STRIPE_PRICE_ID;
@@ -559,7 +567,8 @@ export default {
         client_reference_id: auth.sub,
         success_url: `${url.origin}/dashboard?subscribed=true`,
         cancel_url: `${url.origin}/dashboard`,
-        allow_promotion_codes: true
+        // Codes live on the app's own account; the shared one holds other apps' codes too.
+        allow_promotion_codes: !firmkit
       });
 
       return Response.json({ url: session.url });
@@ -612,9 +621,14 @@ export default {
           { status: 400 }
         );
       // The customer is on Firmkit's account or, for an older subscriber, on the app's own.
-      const portal = (stripe: Stripe) =>
-        stripe.billingPortal.sessions.create({ customer: customerId, return_url: `${url.origin}/dashboard` });
       const firmkit = firmkitStripe(env);
+      const mode = firmkitMode(env);
+      const portal = (stripe: Stripe) =>
+        stripe.billingPortal.sessions.create({
+          customer: customerId,
+          return_url: `${url.origin}/dashboard`,
+          ...(stripe === firmkit && mode && FIRMKIT_PORTAL[mode] ? { configuration: FIRMKIT_PORTAL[mode] } : {})
+        });
       let session: Stripe.BillingPortal.Session;
       try {
         session = await portal(firmkit ?? ownStripe(env));
