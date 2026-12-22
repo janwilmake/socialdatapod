@@ -27,8 +27,32 @@ export interface Env {
   STRIPE_SECRET: string;
   STRIPE_WEBHOOK_SIGNING_SECRET: string;
   STRIPE_PRICE_ID: string;
+  // On Firmkit: its Stripe account (test key in the preview, live in production)
+  STRIPE_KEY?: string;
+  STRIPE_API_HOST?: string;
+  STRIPE_WEBHOOK_SECRET?: string;
   JWT_SECRET: string;
   APP_URL: string; // e.g. https://xarchive.example.com
+}
+
+// ============================================================================
+// Stripe: on Firmkit, new subscribers pay on Firmkit's account; subscribers who
+// still pay on the app's own account (STRIPE_SECRET) keep working there.
+// ============================================================================
+
+const STRIPE_API_VERSION = "2025-12-15.clover";
+const FIRMKIT_PRICE = { test: "price_1UpaYSCCdhqq9aT44wIEmzGv", live: "price_1Upak7FmJH4parCvLjqCXoRB" };
+// Grok Thyself's own customer portal (the shared account's default is another app's)
+const FIRMKIT_PORTAL = { test: "bpc_1UpadPCCdhqq9aT4dLO3mVq2", live: "bpc_1Upak9FmJH4parCvRfVkEgT0" };
+
+const ownStripe = (env: Env) => new Stripe(env.STRIPE_SECRET, { apiVersion: STRIPE_API_VERSION });
+const firmkitStripe = (env: Env) =>
+  env.STRIPE_KEY ? new Stripe(env.STRIPE_KEY, { apiVersion: STRIPE_API_VERSION, host: env.STRIPE_API_HOST, protocol: "https" }) : null;
+const firmkitMode = (env: Env): "live" | "test" | null =>
+  env.STRIPE_KEY?.startsWith("opsk_live_") ? "live" : env.STRIPE_KEY?.startsWith("opsk_test_") ? "test" : null;
+function firmkitPrice(env: Env): string {
+  const mode = firmkitMode(env);
+  return mode ? FIRMKIT_PRICE[mode] : "";
 }
 
 interface JWTPayload {
@@ -470,24 +494,24 @@ export default {
 
     // ── Stripe webhook ──
     if (path === "/webhook/stripe" && request.method === "POST") {
-      const stripe = new Stripe(env.STRIPE_SECRET, {
-        apiVersion: "2025-12-15.clover"
-      });
+      const stripe = ownStripe(env);
       const rawBody = await request.text();
       const sig = request.headers.get("stripe-signature");
       if (!sig)
         return Response.json({ error: "No signature" }, { status: 400 });
 
-      let event: Stripe.Event;
-      try {
-        event = await stripe.webhooks.constructEventAsync(
-          rawBody,
-          sig,
-          env.STRIPE_WEBHOOK_SIGNING_SECRET
-        );
-      } catch (err: any) {
-        return Response.json({ error: err.message }, { status: 400 });
+      // Events come from both accounts while subscribers pay on both.
+      let event: Stripe.Event | undefined;
+      let lastError = "No webhook secret";
+      for (const secret of [env.STRIPE_WEBHOOK_SECRET, env.STRIPE_WEBHOOK_SIGNING_SECRET]) {
+        if (!secret || event) continue;
+        try {
+          event = await stripe.webhooks.constructEventAsync(rawBody, sig, secret);
+        } catch (err: any) {
+          lastError = err.message;
+        }
       }
+      if (!event) return Response.json({ error: lastError }, { status: 400 });
 
       const registry = getRegistry(env);
 
@@ -507,11 +531,13 @@ export default {
         event.type === "invoice.payment_failed"
       ) {
         const obj = event.data.object as any;
-        const xUserId =
-          obj.metadata?.x_user_id ||
-          obj.subscription_details?.metadata?.x_user_id;
+        const details = obj.parent?.subscription_details ?? obj.subscription_details;
+        const xUserId = obj.metadata?.x_user_id || details?.metadata?.x_user_id;
+        const subscriptionId =
+          event.type === "customer.subscription.deleted" ? obj.id : details?.subscription ?? obj.subscription;
         if (xUserId) {
-          await registry.deactivateSubscription(xUserId);
+          // Only the subscription the user pays with now: an old one ending doesn't count.
+          await registry.deactivateSubscription(xUserId, typeof subscriptionId === "string" ? subscriptionId : subscriptionId?.id);
         }
       }
 
@@ -524,20 +550,25 @@ export default {
       if (!auth)
         return Response.json({ error: "Unauthorized" }, { status: 401 });
 
-      const stripe = new Stripe(env.STRIPE_SECRET, {
-        apiVersion: "2025-12-15.clover"
-      });
+      // One subscription per user: a second checkout would bill twice.
+      if ((await getRegistry(env).getStatus(auth.sub)).subscribed)
+        return Response.json({ error: "Already subscribed: manage it under Manage subscription" }, { status: 409 });
+      const firmkit = firmkitStripe(env);
+      const stripe = firmkit ?? ownStripe(env);
+      const price = firmkit ? firmkitPrice(env) : env.STRIPE_PRICE_ID;
+      if (!price) return Response.json({ error: "Subscriptions are not open yet" }, { status: 503 });
       const session = await stripe.checkout.sessions.create({
         mode: "subscription",
         payment_method_types: ["card"],
-        line_items: [{ price: env.STRIPE_PRICE_ID, quantity: 1 }],
+        line_items: [{ price, quantity: 1 }],
         subscription_data: {
           metadata: { x_user_id: auth.sub }
         },
         client_reference_id: auth.sub,
         success_url: `${url.origin}/dashboard?subscribed=true`,
         cancel_url: `${url.origin}/dashboard`,
-        allow_promotion_codes: true
+        // Codes live on the app's own account; the shared one holds other apps' codes too.
+        allow_promotion_codes: !firmkit
       });
 
       return Response.json({ url: session.url });
@@ -589,13 +620,22 @@ export default {
           { error: "No active subscription" },
           { status: 400 }
         );
-      const stripe = new Stripe(env.STRIPE_SECRET, {
-        apiVersion: "2025-12-15.clover"
-      });
-      const session = await stripe.billingPortal.sessions.create({
-        customer: customerId,
-        return_url: `${url.origin}/dashboard`
-      });
+      // The customer is on Firmkit's account or, for an older subscriber, on the app's own.
+      const firmkit = firmkitStripe(env);
+      const mode = firmkitMode(env);
+      const portal = (stripe: Stripe) =>
+        stripe.billingPortal.sessions.create({
+          customer: customerId,
+          return_url: `${url.origin}/dashboard`,
+          ...(stripe === firmkit && mode && FIRMKIT_PORTAL[mode] ? { configuration: FIRMKIT_PORTAL[mode] } : {})
+        });
+      let session: Stripe.BillingPortal.Session;
+      try {
+        session = await portal(firmkit ?? ownStripe(env));
+      } catch (err: any) {
+        if (!firmkit || err?.code !== "resource_missing" || !env.STRIPE_SECRET) throw err;
+        session = await portal(ownStripe(env));
+      }
       return Response.json({ url: session.url });
     }
 
@@ -1557,7 +1597,15 @@ export class UserDO extends DurableObject<Env> {
     return u?.stripe_customer_id || "";
   }
 
-  async deactivateSubscription(userId: string) {
+  async deactivateSubscription(userId: string, subscriptionId?: string) {
+    if (subscriptionId) {
+      this.sql.exec(
+        `UPDATE users SET subscribed=0 WHERE user_id=? AND (stripe_subscription_id IS NULL OR stripe_subscription_id=?)`,
+        userId,
+        subscriptionId
+      );
+      return;
+    }
     this.sql.exec(`UPDATE users SET subscribed=0 WHERE user_id=?`, userId);
   }
 
