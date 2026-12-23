@@ -125,8 +125,17 @@ export default {
       });
     }
 
-    // Check cache first
-    const cacheKey = `user:${username}`;
+    const provider = env.PROFILE_PROVIDER ?? "twitterapi";
+    const blipbird = provider === "blipbird";
+    if (!blipbird && provider !== "twitterapi") {
+      return new Response("Unknown PROFILE_PROVIDER", { status: 500 });
+    }
+    if (blipbird && !/^[a-z0-9_]{1,15}$/.test(username)) {
+      return new Response("Invalid username", { status: 400 });
+    }
+
+    // Preserve existing entries and keep provider-specific fields separate.
+    const cacheKey = blipbird ? `blipbird:user:${username}` : `user:${username}`;
     /**
      *  @type {TwitterUser}
      */
@@ -141,16 +150,18 @@ export default {
       });
     }
 
+    const apiKey = blipbird ? env.BLIPBIRD_API_KEY?.trim() : env.TWITTER_API_KEY;
+    if (blipbird && (!apiKey || apiKey === env.TWITTER_API_KEY?.trim())) {
+      return new Response("Configure a separate BLIPBIRD_API_KEY", { status: 500 });
+    }
+
     try {
-      // Fetch user info from TwitterAPI.io
+      const origin = blipbird ? "https://api.blipbird.com" : "https://api.twitterapi.io";
       const twitterResponse = await fetch(
-        `https://api.twitterapi.io/twitter/user/info?userName=${encodeURIComponent(
-          username,
-        )}`,
+        `${origin}/twitter/user/info?userName=${encodeURIComponent(username)}`,
         {
-          headers: {
-            "X-API-Key": env.TWITTER_API_KEY,
-          },
+          redirect: "error",
+          headers: { "X-API-Key": apiKey },
         },
       );
 
@@ -161,6 +172,14 @@ export default {
       }
 
       const twitterData = await twitterResponse.json();
+
+      if (blipbird && twitterData.status === "success") {
+        const profile = twitterData.data;
+        if (!profile?.id || profile.userName?.toLowerCase() !== username ||
+            typeof profile.profilePicture !== "string") {
+          return new Response("Invalid profile response", { status: 502 });
+        }
+      }
 
       // Check if the response indicates success
       if (twitterData.status !== "success" || !twitterData.data) {
